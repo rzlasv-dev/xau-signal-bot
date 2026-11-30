@@ -1,0 +1,107 @@
+# =====================================================================
+#  XAU/USD Signal Bot — semua parameter strategi & operasional
+#  Satuan "atr" = kelipatan ATR(14) Wilder pada timeframe terkait.
+#  Waktu sesi dalam jam New York (America/New_York, otomatis DST).
+# =====================================================================
+
+[instrument]
+symbol = "XAU/USD"
+digits = 2
+pip = 0.1
+
+[costs]
+# Harga Twelve Data = BID. BUY terisi di ASK = BID + spread.
+spread = 0.25            # USD/oz (Exness Standard). Override env: SPREAD_USD
+slippage = 0.05          # USD/oz saat stop tereksekusi. Override env: SLIPPAGE_USD
+
+[sessions]
+london_kz = [2, 5]       # jam NY [mulai, selesai)
+ny_kz = [7, 11]
+asia_kz_enabled = false
+asia_kz = [20, 23]
+silver_bullet = [[3, 4], [10, 11]]
+dashboard_wib = [19, 4]  # jendela dashboard rutin (jam WIB, melewati tengah malam)
+dashboard_every_hours = 3
+
+[data]
+outputsize_15m = 500
+outputsize_5m = 150
+outputsize_4h = 120
+outputsize_1d = 40
+cache_ttl_4h = 900
+cache_ttl_1d = 14400
+min_api_gap_seconds = 1.0
+atr_period = 14
+
+[structure]
+swing_left = 2
+swing_right = 2
+min_leg_atr = 1.0        # amplitudo minimal antar swing berlawanan
+bos_buffer_atr = 0.05    # close harus menembus level + buffer agar dihitung BOS
+eq_tolerance_atr = 0.18  # toleransi equal highs/lows (1H)
+
+[strategy]
+scan_bars = 24           # jendela pencarian titik sweep (bar 15M)
+origin_window = 3        # titik sweep harus ekstrem dalam ±N bar
+reclaim_bars = 3         # close kembali melewati level dalam N bar
+max_fvg_from_origin = 6  # displacement maksimal N bar setelah titik sweep
+disp_body_atr = 0.70
+disp_body_ratio = 0.55
+disp_alt_range_atr = 1.20
+disp_alt_body_ratio = 0.50
+disp_max_range_atr = 3.20  # pelindung news spike
+min_fvg_atr = 0.15
+shift_window = 4         # close menembus CISD/MSS dalam N bar sejak displacement
+max_setup_age_bars = 12  # FVG maksimal 3 jam (12 bar 15M) saat sinyal dikirim
+allow_bos_continuation = true
+
+[risk]
+sl_buffer_atr = 0.30
+min_sl_atr = 0.40
+max_sl_atr = 3.00
+min_rr_tp1 = 1.5
+min_rr_tp2 = 2.5
+retest_drift_atr = 0.8   # harga sudah menyentuh zona lalu lari > N ATR -> setup terlewat
+
+[scoring]
+htf_4h_aligned = 20
+htf_4h_counter = -15
+bias_1h_aligned = 10
+pd_zone_correct = 10
+session_pool_sweep = 15
+ote_overlap = 15
+extreme_overlap = 10
+order_block = 10
+htf_pd_array = 10
+silver_bullet = 5
+strong_displacement = 5
+strong_displacement_atr = 1.5
+obstacle_before_tp1 = -10
+
+[grades]
+a_plus = 75
+a = 60
+b = 45
+min_grade = "B"          # "A+", "A", atau "B". Override env: MIN_GRADE
+
+[lifecycle]
+signal_ttl_minutes = 240   # limit belum terisi -> kedaluwarsa (juga saat rollover 17:00 NY)
+cancel_on_4h_flip = true   # batalkan limit pending bila struktur 4H berbalik (kecuali counter-4H)
+journal_days = 14
+max_saved_ids = 300
+
+[m5]
+refine = true            # kirim pesan "refine" saat M5 konfirmasi di zona
+disp_body_atr = 0.80
+disp_body_ratio = 0.55
+min_fvg_atr = 0.15
+sl_buffer_atr = 0.25
+max_fvg_age_bars = 6
+min_rr_tp1 = 1.5
+
+[runtime]
+relay_max_minutes = 330
+active_interval_seconds = 300
+idle_interval_seconds = 900
+funnel_log_every_cycles = 6
+state_file = "state.json"

@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.env
+state.json
+.state-*
+relay_parked
+bot.log
+*.csv
+.ruff_cache/
