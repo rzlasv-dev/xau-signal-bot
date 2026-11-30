@@ -1,90 +1,99 @@
-# DESIGN.md — Bot Sinyal XAU/USD Generasi 2
+# DESIGN.md — XAU/USD Price Action Signal Bot
 
-## 1. Tujuan
-Mengirim sinyal entry XAU/USD yang **langsung bisa dieksekusi** (limit order lengkap entry/SL/TP),
-dengan frekuensi yang bisa diatur (`min_grade`), dan setiap sinyal menjelaskan alasannya (skor konfluensi).
+Spesifikasi hasil wawancara dengan pemilik repo (30 Nov 2026). Semua angka bisa diubah di
+`xaubot/config/settings.toml`. Konvensi harga: data Twelve Data = **BID**; ASK = BID + spread.
 
-## 2. Arsitektur
+## 1. Strategi
+
+### 1.1 Trend H1 (candle H1 yang sudah tutup)
+- Swing fractal 2-kiri/2-kanan, bergantian high-low, amplitudo ≥ `trend.min_swing_atr` × ATR H1.
+- **UP**: 2 swing high terakhir naik **dan** 2 swing low terakhir naik, dan close H1 terakhir belum
+  menembus swing low terakhir. **DOWN**: kebalikannya. Selain itu **SIDEWAYS**.
+- Leg H1 terakhir (untuk pullback): UP = swing low terakhir → high tertinggi sesudahnya.
+
+### 1.2 Level support/resistance
+Sumber (hanya yang sudah terbentuk **sebelum** candle konfirmasi dibuka):
+- **Swing H1** (±10 hari) yang disentuh ≥ 2× (swing itu sendiri + ≥1 sentuhan lain, toleransi 0.25 ATR H1).
+- **Level harian** dari H1 per hari trading (17:00 NY): PDH, PDL, open hari ini; PWH, PWL (minggu trading lalu).
+- **Swing M15** (±2 hari).
+Level berdekatan (≤ 0.25 ATR H1) digabung menjadi zona; lebar zona maksimal 0.5 ATR H1.
+
+### 1.3 Pola candle konfirmasi (M5, sudah tutup)
+- Range candle ≥ 0.5 ATR M5 (candle mini diabaikan).
+- **Pin bar bullish**: ekor bawah ≥ 2× body, ekor bawah ≥ 50% range, ekor atas ≤ 25% range (bearish: cermin).
+- **Engulfing bullish**: candle sebelumnya bearish (body > 0.05 ATR), candle sekarang bullish, open ≤ close
+  sebelumnya, close ≥ open sebelumnya, body lebih besar. Formasi = 2 candle (ekstremnya untuk sentuhan & SL).
+
+### 1.4 Setup (BUY; SELL = cermin)
+Formasi menyentuh zona support: low formasi ≤ batas atas zona + 0.2 ATR M5, tidak menembus lebih dari
+1 ATR M5 di bawah zona, dan close candle konfirmasi ≥ batas atas zona.
+Prioritas (satu candle = satu sinyal):
+1. **Breakout + retest**: dalam 24 candle M5 sebelumnya ada close > batas atas zona + 0.1 ATR, sebelumnya
+   harga di bawah zona, dan sejak breakout tidak ada close kembali di bawah zona. Wajib trend H1 = UP.
+2. **Pullback**: trend H1 = UP dan low formasi sudah koreksi ≥ 38.2% dari leg H1 terakhir.
+3. **Rejection**: trend H1 = UP, atau SIDEWAYS (SIDEWAYS: BUY di support & SELL di resistance).
+BUY saat trend H1 = DOWN ditolak.
+
+### 1.5 Rencana trade
+- **Entry buy stop** (harga ASK) = high candle konfirmasi + buffer + spread → terpicu saat BID menyentuh high.
+  **Sell stop** (BID) = low candle konfirmasi − buffer.
+- **SL buy** (BID) = low formasi − 0.1 ATR M5. **SL sell** (dinilai di ASK) = high formasi + 0.1 ATR M5 + spread.
+- Jarak SL wajib 0.5–4.0 ATR M5 dan minimal $1.50 (≈6× spread).
+- **TP1** = zona S/R berikutnya searah (tepi terdekat), bukan zona yang disentuh, dan RR ≥ 1.5.
+  Bila RR level berikutnya < 1.0 → setup dilewati (terhalang). Bila 1.0–1.5 atau tidak ada level → TP1 = 2R.
+  **TP2** = zona berikutnya sesudah TP1, fallback 3R.
+- **Masa berlaku**: 6 candle M5 setelah candle konfirmasi tutup (30 menit). Batal bila SL tersentuh dulu.
+- **TP1** → tutup 50%, SL ke harga fill (breakeven), sisa ke TP2.
+
+### 1.6 Aturan lain
+- Jam sinyal: candle konfirmasi tutup di **02:00–11:00 NY** (London + NY), pasar buka.
+- Maksimal **2 sinyal aktif** (PENDING/FILLED/TP1_HIT). Zona yang sama + arah sama tidak dipakai ulang
+  selama sinyalnya masih aktif.
+- Telegram: sinyal, update status, rekap harian ±05:00 WIB. (Peringatan kegagalan workflow tetap ada.)
+
+## 2. Analisis risiko bug & pencegahan (wajib dijaga saat mengubah kode)
+
+| # | Risiko | Pencegahan | Tes |
+|---|---|---|---|
+| 1 | Candle belum tutup dipakai (repaint) | `split_closed_live` berbasis timestamp; analisis hanya candle closed | test_core |
+| 2 | API telat / siklus terlewat → sinyal basi | Validasi kirim: masih dalam 6 candle, belum terpicu, SL belum tersentuh, harga belum lewat entry | test_pipeline |
+| 3 | Batas hari / DST salah | Hari trading 17:00 NY via zoneinfo; tes musim dingin & panas | test_core |
+| 4 | Data dobel/tidak urut/kosong | `normalize_ohlc`; minimal jumlah candle | test_core |
+| 5 | Swing dipakai sebelum terkonfirmasi | Swing menyimpan `confirmed_at`; hanya dipakai sesudahnya | test_analysis |
+| 6 | Level dibentuk oleh candle setup itu sendiri | Sumber level wajib `formed_at` ≤ open formasi | test_analysis |
+| 7 | Penggabungan level berantai | Lebar zona dibatasi | test_analysis |
+| 8 | TP1 = zona entry sendiri | Zona yang disentuh & zona di antara SL–entry dikecualikan | test_strategy |
+| 9 | Sentuhan dari masa depan | Sentuhan dihitung hanya sebelum waktu evaluasi | test_analysis |
+| 10 | Bagi nol (doji) | Rumus perbandingan, tanpa pembagian body | test_analysis |
+| 11 | Engulfing palsu | Syarat tegas warna, body, open/close | test_analysis |
+| 12 | Candle mini | Range ≥ 0.5 ATR | test_analysis |
+| 13 | ATR belum valid | Minimal 50 candle | test_pipeline |
+| 14 | Satu candle → banyak sinyal | Satu sinyal per (candle, arah); prioritas setup | test_strategy |
+| 15 | Urutan breakout/retest salah | Urutan waktu dicek; breakout gagal bila close kembali | test_strategy |
+| 16 | Leg H1 belum selesai | Leg dari swing terkonfirmasi | test_analysis |
+| 17 | Terpicu & SL di candle sama dihitung menang | Dihitung kalah; TP tidak dihitung di candle pemicu | test_execution |
+| 18 | Gap melewati entry | Fill = harga terburuk (entry vs open) | test_execution |
+| 19 | Masa berlaku meleset 1 candle | Batas waktu eksplisit `valid_until`; tes di batas | test_execution |
+| 20 | Lupa spread | Semua aturan Bid/Ask di `trade_sim` | test_execution |
+| 21 | SL terlalu tipis → RR palsu | Batas min/max SL | test_strategy |
+| 22 | Batas 2 sinyal terlewati | Hitungan diperbarui sebelum tiap kirim | test_engine |
+| 23 | Kirim lalu crash → dobel | State disimpan segera, tulis atomik | test_engine |
+| 24 | Telegram gagal → kirim telat | Validasi ulang (#2) tiap siklus | test_engine |
+| 25 | Dua runner bersamaan | concurrency + watchdog workflow | — |
+| 26 | Kuota API | Cache M15/H1; ±200 request/hari | — |
+| 27 | Satu error mematikan bot | Exception per siklus ditangkap, backoff | — |
+| 28 | Backtest ≠ live | Fungsi strategi & lifecycle yang sama; tes paritas | test_engine |
+
+## 3. Arsitektur
 
 ```
-xaubot/
-  config/settings.toml      semua parameter (strategi, sesi, biaya broker, TTL, grade minimal)
-  config/__init__.py        loader TOML -> dataclass Settings (frozen, validasi kunci & nilai)
-  data/twelvedata.py        klien Twelve Data (retry, cache TTL, jeda request, sensor rahasia)
-  data/indicators.py        ATR Wilder, split candle closed/live, resample 1H & blok hari trading
-  market/clock.py           NY/WIB, hari trading (17:00 NY), killzone, jam pasar, rollover
-  market/structure.py       swing kausal, BOS by close, dealing range, FVG HTF unmitigated
-  market/liquidity.py       pool bertimestamp: PDH/PDL, PWH/PWL, Asia, London, EQH/EQL, swing 15M
-  market/context.py         konteks HTF per siklus (bias 4H/1H, range 1H, pool, PD array)
-  strategy/candidates.py    tahap WAJIB 1–3 + funnel
-  strategy/planner.py       tahap WAJIB 4: entry, SL, TP, validasi
-  strategy/scoring.py       skor konfluensi + grade
-  strategy/pipeline.py      orkestrasi scan
-  strategy/m5.py            refine M5 opsional
-  execution/trade_sim.py    state machine Bid/Ask (dipakai live & backtest)
-  execution/lifecycle.py    state.json, advance_signal, expiry, jurnal, funnel, rekap
-  notify/telegram.py        pengirim aman (potong HTML, retry, fallback plain-text)
-  notify/messages.py        template pesan
-  runner/engine.py          satu siklus kerja (dipakai semua mode)
-  runner/__main__.py        mode relay (GitHub Actions), daemon (Termux/VPS), once
-backtest/run.py             walk-forward memakai scan & evaluate_signals yang sama
-backtest/synthetic.py       data sintetis untuk self-test (bukan data pasar)
-scripts/                    termux-setup.sh, run-daemon.sh
-.github/workflows/bot.yml   estafet 5,5 jam via GITHUB_TOKEN + parkir akhir pekan
+xaubot/config/        settings.toml + loader dataclass (kunci tak dikenal ditolak)
+xaubot/core/          clock (NY/WIB, sesi, hari trading), candles (normalisasi, ATR, closed/live, resample)
+xaubot/data/          klien Twelve Data (cache, retry, sensor rahasia)
+xaubot/analysis/      swings, trend H1, levels S/R, patterns
+xaubot/strategy/      models, setups (deteksi), planner (entry/SL/TP), pipeline (scan + validasi)
+xaubot/execution/     trade_sim (Bid/Ask stop order), lifecycle (state, jurnal, rekap)
+xaubot/notify/        telegram (pengirim aman), messages (template)
+xaubot/runner/        engine (satu siklus), __main__ (relay / daemon / once)
+backtest/             run.py (walk-forward), synthetic.py (data uji mekanik)
 ```
-
-## 3. Logika sinyal
-
-Scan setiap siklus (5 menit) pada candle 15M yang sudah tutup, hanya di killzone London (02:00–05:00 NY)
-dan NY (07:00–11:00 NY); Asia opsional (`asia_kz_enabled`).
-
-### 3.1 Tahap WAJIB (hanya 4)
-1. **Event likuiditas**: titik ekstrem lokal (±3 bar) yang menyapu pool yang SUDAH terbentuk dan belum
-   pernah diambil (PDH/PDL, PWH/PWL, Asia, London, EQH/EQL, 3 swing 15M terakhir); maksimal 1 close di luar
-   level dan ada close kembali dalam 3 bar. ATAU **BOS continuation** 15M searah bias 4H/1H.
-2. **Displacement + FVG**: candle body ≥0.7 ATR & ≥55% range, ATAU range ≥1.2 ATR & body ≥50%;
-   range ≤3.2 ATR (news spike ditolak). FVG ≥0.15 ATR, displacement ≤6 bar dari titik event.
-3. **Structure shift**: close menembus CISD atau MSS dalam ≤4 bar sejak displacement (BOS = otomatis).
-4. **Rencana valid**: FVG belum ditembus close & ekstrem sweep belum tersentuh lagi; umur ≤12 bar;
-   SL di balik ekstrem − 0.3 ATR (+spread untuk SELL), jarak SL 0.4–3.0 ATR; RR TP1 ≥1.5 dihitung dari
-   entry realistis; TP1 belum tersentuh; bila harga sudah retest lalu lari >0.8 ATR → terlewat.
-
-### 3.2 Skor konfluensi (0–100)
-| Faktor | Poin |
-|---|---|
-| Searah struktur 4H | +20 (melawan 4H: −15) |
-| Searah bias 1H | +10 |
-| Entry di discount (BUY) / premium (SELL) range 1H | +10 |
-| Sweep pool sesi (bukan sekadar swing 15M) | +15 |
-| FVG overlap OTE 0.618–0.786 (atau 0.786–0.886: +10) | +15 |
-| Order block overlap FVG | +10 |
-| Di dalam PD array HTF searah (FVG 4H/1H) | +10 |
-| Silver Bullet (03–04 / 10–11 NY) | +5 |
-| Displacement kuat (range ≥1.5 ATR) | +5 |
-| Pool lawan menghalangi sebelum TP1 | −10 |
-
-Grade **A+ ≥75, A ≥60, B ≥45**; di bawah B tidak dikirim. `min_grade` (default B) mengatur frekuensi.
-Satu titik event = maksimal satu sinyal (FVG dengan skor tertinggi).
-
-### 3.3 Rencana trade
-- **Entry**: 0.705 leg bila FVG overlap OTE, selain itu CE (50%) FVG. Leg Fibonacci dikunci sampai
-  candle pertama yang kembali ke FVG. Mode: `LIMIT`, `RETEST` (zona sudah disentuh, harga belum lari),
-  `IN_ZONE` (harga di zona → entry = harga sekarang).
-- **TP1**: Draw on Liquidity terdekat (pool belum tersapu / batas range 1H) yang memenuhi RR minimum;
-  fallback Fib −0.272 atau 2R. **TP2**: DOL berikutnya ≥2.5R / Fib −0.618 / 3R. Kelola: 50% di TP1, sisa BE.
-- **Masa berlaku limit**: 240 menit sejak dikirim atau rollover 17:00 NY. Dibatalkan bila struktur 4H
-  berbalik (kecuali sinyal counter-4H).
-- **Refine M5** (`[m5] refine = true`): sesudah harga menyentuh zona, M5 CISD + FVG → pesan entry/SL lebih tipis.
-
-### 3.4 Funnel
-Setiap titik event menyimpan satu alasan per hari trading (`no_displacement`, `fvg_too_small`, `no_shift`,
-`stale`, `invalidated`, `missed`, `sl_size`, `front_run`, `low_score`, `ok`). "ok" tidak pernah ditimpa;
-"stale" tidak menimpa alasan lain. Ringkasan muncul di log `[FUNNEL]` dan rekap harian.
-
-## 4. Teknis
-- Data Twelve Data (`15min`, `5min` hanya saat ada sinyal terbuka, `4h` cache 15 menit, `1day` cache 4 jam):
-  ±300 request/hari, di bawah kuota gratis 800/hari.
-- Telegram: sinyal, update lifecycle, refine M5, dashboard tiap 3 jam (19:00–04:00 WIB), rekap ~05:00 WIB.
-- GitHub Actions: estafet 5,5 jam via `GITHUB_TOKEN`; parkir saat akhir pekan; cron cadangan + cron
-  pembukaan Minggu. **Repo private** = kuota menit terbatas (lihat README).
-- Termux/VPS: `scripts/run-daemon.sh` (mode daemon, restart otomatis).

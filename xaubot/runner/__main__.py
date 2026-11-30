@@ -15,8 +15,8 @@ import threading
 import time
 
 from xaubot.config import load_settings
+from xaubot.core.clock import aligned_sleep_seconds, is_market_closed, minutes_until_open
 from xaubot.data.twelvedata import TwelveDataClient, create_http_session, redact
-from xaubot.market.clock import aligned_sleep_seconds, is_market_closed, minutes_until_open
 from xaubot.notify.telegram import TelegramSender
 from xaubot.runner.engine import Engine
 
@@ -37,7 +37,6 @@ def build_engine(settings_path: str | None = None) -> Engine:
 
 def run(mode: str, settings_path: str | None = None) -> int:
     engine = build_engine(settings_path)
-    engine.manual_start = os.getenv("GITHUB_EVENT_NAME", "manual") in ("workflow_dispatch", "manual")
     stop = threading.Event()
 
     def _shutdown(signum, _frame):
@@ -50,7 +49,7 @@ def run(mode: str, settings_path: str | None = None) -> int:
     started = time.monotonic()
     max_runtime = engine.s.runtime.relay_max_minutes * 60 if mode == "relay" else float("inf")
     failures = 0
-    log.info("XAU/USD signal bot mulai (mode=%s, min_grade=%s).", mode, engine.s.grades.min_grade)
+    log.info("XAU/USD price action bot mulai (mode=%s).", mode)
 
     while not stop.is_set():
         try:

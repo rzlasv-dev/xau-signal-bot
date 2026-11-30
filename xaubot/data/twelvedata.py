@@ -12,7 +12,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from xaubot.data.indicators import add_atr, normalize_ohlc
+from xaubot.core.candles import add_atr, normalize_ohlc
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def create_http_session() -> requests.Session:
         total=3,
         backoff_factor=1.0,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "POST"],
+        allowed_methods=["GET"],  # POST (Telegram) tidak diulang otomatis: cegah pesan dobel
         raise_on_status=False,
     )
     adapter = HTTPAdapter(max_retries=retry)

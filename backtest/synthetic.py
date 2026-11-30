@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from xaubot.data.indicators import add_atr
+from xaubot.core.candles import add_atr
 
 
 def generate_m5(seed: int = 1, days: int = 10, start: str = "2026-09-07 00:00", price: float = 2650.0) -> pd.DataFrame:

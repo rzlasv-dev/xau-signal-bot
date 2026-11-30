@@ -1,14 +1,17 @@
 """
-State machine trade tunggal (dipakai live lifecycle & backtester -> hasil identik).
+State machine stop order (dipakai bot live & backtest -> hasil identik). Risiko #17, #18, #20.
 
-Konvensi: OHLC = BID, ASK = BID + spread.
-  BUY : fill bila ASK <= entry (low + spread <= entry); SL/TP dinilai di BID.
-  SELL: fill bila BID >= entry; SL/TP dinilai di ASK (high/low + spread).
-Urutan konservatif dalam satu bar:
-  PENDING : fill dicek dulu; bar yang sama juga kena SL -> FILLED lalu SL_HIT. TP tidak diklaim di bar fill.
-            Tanpa fill: TP1 tersentuh -> CANCELLED_FRONTRUN; SL tersentuh -> CANCELLED_INVALIDATED.
-  FILLED  : SL dicek sebelum TP.
-  TP1_HIT : 50% ditutup di TP1, sisa ke breakeven; BE dicek sebelum TP2 (kecuali bar TP1 itu sendiri).
+Konvensi harga: OHLC = BID, ASK = BID + spread.
+  BUY : buy stop terpicu bila ASK high >= entry; fill = max(entry, ASK open) (gap -> harga lebih buruk).
+        SL/TP/BE dinilai di BID. Keluar SL = min(sl, BID open) - slippage.
+  SELL: sell stop terpicu bila BID low <= entry; fill = min(entry, BID open).
+        SL/TP/BE dinilai di ASK. Keluar SL = max(sl, ASK open) + slippage.
+Hasil dalam satuan R = jarak entry–SL rencana.
+Urutan konservatif dalam satu candle:
+  PENDING : terpicu dulu; bila candle yang sama juga kena SL -> kalah. TP tidak dihitung di candle pemicu.
+            Tidak terpicu tapi SL tersentuh -> CANCELLED_INVALIDATED.
+  FILLED  : SL sebelum TP.
+  TP1_HIT : 50% ditutup di TP1, SL sisa = harga fill. BE dicek sebelum TP2 (kecuali candle TP1 itu sendiri).
 """
 
 from __future__ import annotations
@@ -17,21 +20,11 @@ from dataclasses import dataclass
 
 PENDING, FILLED, TP1_HIT = "PENDING", "FILLED", "TP1_HIT"
 TP2_HIT, SL_HIT, CLOSED_BE = "TP2_HIT", "SL_HIT", "CLOSED_BE"
-CANCELLED_FRONTRUN = "CANCELLED_FRONTRUN"
-CANCELLED_INVALIDATED = "CANCELLED_INVALIDATED"
-CANCELLED_BIAS_FLIP = "CANCELLED_BIAS_FLIP"
-EXPIRED = "EXPIRED"
+CANCELLED_INVALIDATED, EXPIRED = "CANCELLED_INVALIDATED", "EXPIRED"
+ENTRY_FILLED = "ENTRY_FILLED"
 
 OPEN_STATUSES = (PENDING, FILLED, TP1_HIT)
-TERMINAL_STATUSES = (
-    TP2_HIT,
-    SL_HIT,
-    CLOSED_BE,
-    CANCELLED_FRONTRUN,
-    CANCELLED_INVALIDATED,
-    CANCELLED_BIAS_FLIP,
-    EXPIRED,
-)
+TERMINAL_STATUSES = (TP2_HIT, SL_HIT, CLOSED_BE, CANCELLED_INVALIDATED, EXPIRED)
 WIN_STATUSES = (TP1_HIT, TP2_HIT, CLOSED_BE)
 
 
@@ -41,80 +34,74 @@ class CostModel:
     slippage: float = 0.05
 
 
-def _rr(trade: dict, target: float) -> float:
-    risk = abs(float(trade["entry"]) - float(trade["sl"]))
-    return abs(float(target) - float(trade["entry"])) / risk if risk > 0 else 0.0
-
-
-def _sl_pnl(trade: dict, cost: CostModel) -> float:
-    risk = abs(float(trade["entry"]) - float(trade["sl"]))
-    return -1.0 - (cost.slippage / risk) if risk > 0 else -1.0
-
-
-def step_trade(trade: dict, low: float, high: float, bar_ts: str, cost: CostModel) -> list[str]:
-    """Memajukan trade satu bar (in-place). Mengembalikan daftar event yang terjadi."""
-    status = trade.get("status")
+def step_trade(t: dict, o: float, h: float, lo: float, bar_ts: str, cost: CostModel) -> list[str]:
+    """Memajukan trade satu candle (mengubah `t`). Mengembalikan event yang terjadi."""
+    status = t["status"]
     if status not in OPEN_STATUSES:
         return []
-    is_buy = trade["direction"] == "BULLISH"
-    entry, sl = float(trade["entry"]), float(trade["sl"])
-    tp1, tp2 = float(trade["tp1"]), float(trade["tp2"])
-    spr = cost.spread
+    buy = t["side"] == "BUY"
+    entry, sl, tp1, tp2 = (float(t[k]) for k in ("entry", "sl", "tp1", "tp2"))
+    unit = abs(entry - sl)  # 1R rencana
+    spr, slip = cost.spread, cost.slippage
+    sign = 1.0 if buy else -1.0
 
-    if is_buy:
-        fill_hit = low + spr <= entry
-        sl_hit = low <= sl
-        tp1_hit, tp2_hit = high >= tp1, high >= tp2
-        be_hit = low <= entry
-    else:
-        fill_hit = high >= entry
-        sl_hit = high + spr >= sl
-        tp1_hit, tp2_hit = low + spr <= tp1, low + spr <= tp2
-        be_hit = high + spr >= entry
+    # Harga yang relevan per sisi: BUY keluar di BID, SELL keluar di ASK
+    ex_open, ex_high, ex_low = (o, h, lo) if buy else (o + spr, h + spr, lo + spr)
+    sl_hit = ex_low <= sl if buy else ex_high >= sl
 
-    trade.setdefault("pnl_r", 0.0)
+    def r(price: float) -> float:
+        return sign * (price - float(t["fill"])) / unit
+
+    def sl_exit() -> float:
+        return (min(sl, ex_open) - slip) if buy else (max(sl, ex_open) + slip)
+
+    events: list[str] = []
     if status == PENDING:
-        if fill_hit:
-            trade["status"] = FILLED
-            trade["filled_bar_ts"] = bar_ts
+        triggered = (h + spr >= entry) if buy else (lo <= entry)
+        if not triggered:
             if sl_hit:
-                trade["status"] = SL_HIT
-                trade["pnl_r"] = _sl_pnl(trade, cost)
-                return ["ENTRY_FILLED", SL_HIT]
-            return ["ENTRY_FILLED"]
-        if tp1_hit:
-            trade["status"] = CANCELLED_FRONTRUN
-            return [CANCELLED_FRONTRUN]
+                t["status"] = CANCELLED_INVALIDATED
+                return [CANCELLED_INVALIDATED]
+            return []
+        t["fill"] = max(entry, o + spr) if buy else min(entry, o)
+        t["filled_bar_ts"] = bar_ts
+        t["status"] = FILLED
+        events.append(ENTRY_FILLED)
         if sl_hit:
-            trade["status"] = CANCELLED_INVALIDATED
-            return [CANCELLED_INVALIDATED]
-        return []
+            t["status"] = SL_HIT
+            t["pnl_r"] = r(sl_exit())
+            events.append(SL_HIT)
+        return events
+
+    fill = float(t["fill"])
+    tp1_hit = ex_high >= tp1 if buy else ex_low <= tp1
+    tp2_hit = ex_high >= tp2 if buy else ex_low <= tp2
 
     if status == FILLED:
         if sl_hit:
-            trade["status"] = SL_HIT
-            trade["pnl_r"] = _sl_pnl(trade, cost)
+            t["status"] = SL_HIT
+            t["pnl_r"] = r(sl_exit())
             return [SL_HIT]
-        if bar_ts == trade.get("filled_bar_ts"):
+        if bar_ts == t.get("filled_bar_ts") or not tp1_hit:
             return []
-        if tp1_hit:
-            trade["status"] = TP1_HIT
-            trade["tp1_bar_ts"] = bar_ts
-            trade["pnl_r"] = 0.5 * _rr(trade, tp1)
-            if tp2_hit:
-                trade["status"] = TP2_HIT
-                trade["pnl_r"] = 0.5 * _rr(trade, tp1) + 0.5 * _rr(trade, tp2)
-                return [TP1_HIT, TP2_HIT]
-            return [TP1_HIT]
-        return []
+        t["status"] = TP1_HIT
+        t["tp1_bar_ts"] = bar_ts
+        t["pnl_r"] = 0.5 * r(tp1)
+        events.append(TP1_HIT)
+        if tp2_hit:
+            t["status"] = TP2_HIT
+            t["pnl_r"] = 0.5 * r(tp1) + 0.5 * r(tp2)
+            events.append(TP2_HIT)
+        return events
 
-    # TP1_HIT
-    if bar_ts != trade.get("tp1_bar_ts") and be_hit:
-        trade["status"] = CLOSED_BE
-        trade["pnl_r"] = 0.5 * _rr(trade, tp1)
+    # TP1_HIT: sisa 50% dengan SL di harga fill
+    be_hit = ex_low <= fill if buy else ex_high >= fill
+    if bar_ts != t.get("tp1_bar_ts") and be_hit:
+        t["status"] = CLOSED_BE
+        t["pnl_r"] = 0.5 * r(tp1)
         return [CLOSED_BE]
     if tp2_hit:
-        trade["status"] = TP2_HIT
-        trade["pnl_r"] = 0.5 * _rr(trade, tp1) + 0.5 * _rr(trade, tp2)
+        t["status"] = TP2_HIT
+        t["pnl_r"] = 0.5 * r(tp1) + 0.5 * r(tp2)
         return [TP2_HIT]
     return []

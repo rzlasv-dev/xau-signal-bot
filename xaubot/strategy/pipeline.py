@@ -1,4 +1,7 @@
-"""Orkestrasi satu scan 15M: konteks HTF -> kandidat (tahap 1–3) -> rencana (tahap 4) -> skor -> setup."""
+"""
+Satu scan: data closed -> trend H1 -> level -> pola M5 -> setup -> rencana -> validasi sebelum kirim.
+Fungsi yang sama dipakai bot live dan backtester (risiko #28).
+"""
 
 from __future__ import annotations
 
@@ -7,62 +10,97 @@ from datetime import datetime
 
 import pandas as pd
 
+from xaubot.analysis.levels import build_zones, daily_sources, h1_swing_sources, m15_swing_sources
+from xaubot.analysis.patterns import detect
+from xaubot.analysis.trend import TrendState, h1_trend
 from xaubot.config import Settings
-from xaubot.data.indicators import split_closed_live
-from xaubot.market.clock import Killzone, ensure_utc, killzone
-from xaubot.market.context import MarketContext, build_context
-from xaubot.strategy.candidates import find_candidates
-from xaubot.strategy.models import Setup
+from xaubot.core.candles import split_closed_live
+from xaubot.core.clock import ensure_utc, in_hours, is_market_closed, is_rollover_break
+from xaubot.strategy.models import Plan, Signal
 from xaubot.strategy.planner import plan_trade
-from xaubot.strategy.scoring import grade_for, meets_min_grade, score_setup
-
-MIN_CLOSED_BARS = 100
+from xaubot.strategy.setups import classify
 
 
 @dataclass
 class ScanResult:
-    setups: list[Setup] = field(default_factory=list)
-    funnel: dict[str, str] = field(default_factory=dict)  # kunci kandidat -> alasan / "ok"
-    context: MarketContext | None = None
+    signals: list[Signal] = field(default_factory=list)
+    funnel: dict[str, str] = field(default_factory=dict)  # "BUY_202612011430" -> alasan / "ok"
+    trend: TrendState | None = None
+    atr_h1: float = 0.0
     note: str = ""
 
 
-def scan(
-    df15: pd.DataFrame,
-    s: Settings,
-    now: datetime,
-    df4h: pd.DataFrame | None = None,
-    df1d: pd.DataFrame | None = None,
-    kz: Killzone | None = None,
-) -> ScanResult:
+def pending_status(
+    plan: Plan, is_buy: bool, after: pd.DataFrame, live: pd.Series | None, spread: float, now: datetime
+) -> str:
+    """
+    Validasi sebelum kirim (risiko #2, #24): order belum kedaluwarsa, belum terpicu, SL belum tersentuh,
+    dan harga sekarang masih di sisi yang benar dari entry (stop order masih bisa dipasang).
+    """
+    if pd.Timestamp(ensure_utc(now)) >= plan.valid_until:
+        return "expired"
+    bars = after if live is None else pd.concat([after, live.to_frame().T], ignore_index=True)
+    if len(bars):
+        highs = bars["high"].astype(float)
+        lows = bars["low"].astype(float)
+        if is_buy:
+            if ((highs + spread) >= plan.entry).any():
+                return "triggered"
+            if (lows <= plan.sl).any():
+                return "invalidated"
+        else:
+            if (lows <= plan.entry).any():
+                return "triggered"
+            if ((highs + spread) >= plan.sl).any():
+                return "invalidated"
+    return "ok"
+
+
+def scan(m5: pd.DataFrame, m15: pd.DataFrame, h1: pd.DataFrame, s: Settings, now: datetime) -> ScanResult:
     now = ensure_utc(now)
-    kz = kz or killzone(now, s.sessions)
-    closed, live = split_closed_live(df15, 15, now)
-    if len(closed) < MIN_CLOSED_BARS:
-        return ScanResult(note=f"Data 15M closed belum cukup ({len(closed)} bar).")
+    m5c, m5_live = split_closed_live(m5, 5, now)
+    m15c, _ = split_closed_live(m15, 15, now)
+    h1c, _ = split_closed_live(h1, 60, now)
+    need = s.data.min_bars
+    if min(len(m5c), len(m15c), len(h1c)) < need:  # risiko #13
+        return ScanResult(note=f"Data belum cukup (M5 {len(m5c)}, M15 {len(m15c)}, H1 {len(h1c)}; minimal {need}).")
 
-    ctx = build_context(closed, s, now, df4h=df4h, df1d=df1d)
-    candidates, funnel = find_candidates(closed, ctx, s)
+    trend = h1_trend(h1c, s.trend)
+    atr_h1 = float(h1c["atr"].iloc[-1])
+    sources = h1_swing_sources(h1c, s.levels) + daily_sources(h1c, now) + m15_swing_sources(m15c, s.levels)
+    result = ScanResult(trend=trend, atr_h1=atr_h1)
 
-    best: dict[str, Setup] = {}
-    last = len(closed) - 1
-    for c in candidates:
-        plan, reason = plan_trade(c, closed, live, ctx, s)
+    # Hanya candle konfirmasi yang order-nya masih mungkin berlaku (<= validity_bars candle terakhir)
+    first = max(1, len(m5c) - s.execution.validity_bars)
+    for i in range(first, len(m5c)):
+        conf_ts = pd.Timestamp(m5c["datetime"].iloc[i])
+        conf_close = conf_ts + pd.Timedelta(minutes=5)
+        if not in_hours(conf_ts.to_pydatetime(), s.session.signal_hours_ny):
+            continue
+        if is_market_closed(conf_close.to_pydatetime()) or is_rollover_break(conf_ts.to_pydatetime()):
+            continue
+
+        formation, reason = detect(m5c, i, s.patterns)
+        if formation is None:
+            if reason == "ambiguous":
+                result.funnel[f"ANY_{conf_ts:%Y%m%d%H%M}"] = reason
+            continue
+        key = f"{formation.side}_{conf_ts:%Y%m%d%H%M}"
+
+        as_of = pd.Timestamp(m5c["datetime"].iloc[formation.start_idx])  # level harus terbentuk sebelum formasi
+        zones = build_zones(sources, atr_h1, s.levels, as_of)
+        setup, reason = classify(m5c, formation, zones, trend, s.setups)
+        if setup is None:
+            result.funnel[key] = reason
+            continue
+        plan, reason = plan_trade(setup, m5c, zones, s)
         if plan is None:
-            funnel.setdefault(c.key, reason)
+            result.funnel[key] = reason
             continue
-        score, parts, counter_4h = score_setup(c, plan, ctx, closed, kz, s)
-        grade = grade_for(score, s)
-        if not meets_min_grade(grade, s):
-            funnel.setdefault(c.key, "low_score")
-            continue
-        funnel[c.key] = "ok"
-        setup = Setup(c, plan, score, grade, parts, counter_4h, age_bars=last - c.c3_idx)
-        # Satu origin (titik sweep/BOS) -> hanya setup dengan skor tertinggi; seri -> FVG paling awal
-        prev = best.get(setup.origin_key)
-        if prev is None or setup.score > prev.score:
-            best[setup.origin_key] = setup
+        status = pending_status(plan, setup.is_buy, m5c.iloc[i + 1 :], m5_live, s.costs.spread, now)
+        result.funnel[key] = status
+        if status == "ok":
+            result.signals.append(Signal(setup, plan))
 
-    setups = sorted(best.values(), key=lambda x: (x.score, -x.age_bars), reverse=True)
-    note = "Setup valid ditemukan." if setups else "Belum ada setup yang lolos 4 syarat wajib + skor minimal."
-    return ScanResult(setups=setups, funnel=funnel, context=ctx, note=note)
+    result.note = "Setup valid ditemukan." if result.signals else "Belum ada setup valid."
+    return result

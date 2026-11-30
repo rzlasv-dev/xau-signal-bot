@@ -15,7 +15,7 @@ TWELVE_API_KEY=
 TELEGRAM_TOKEN=
 TELEGRAM_CHAT_ID=
 # Opsional
-# MIN_GRADE=A
+
 # SPREAD_USD=0.25
 EOF
   echo "==> File .env dibuat. Isi API key & token Telegram: nano .env"

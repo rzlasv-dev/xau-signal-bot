@@ -1,7 +1,7 @@
 [project]
 name = "xau-signal-bot"
-version = "2.0.0"
-description = "Bot sinyal XAU/USD (ICT sweep + displacement FVG + skor konfluensi) ke Telegram"
+version = "3.0.0"
+description = "Bot sinyal XAU/USD price action (trend H1, entry M5) ke Telegram"
 requires-python = ">=3.11"
 dependencies = ["pandas>=2.2", "numpy>=1.26", "requests>=2.31"]
 
