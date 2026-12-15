@@ -1,0 +1,53 @@
+# =====================================================================
+#  XAU/USD Trend Pullback Bot — semua parameter (penjelasan di DESIGN.md)
+#  "atr" = ATR(14) M5. Jam dalam zona New York (otomatis DST).
+# =====================================================================
+
+[instrument]
+symbol = "XAU/USD"
+digits = 2
+pip = 0.1
+
+[costs]
+spread = 0.25            # USD/oz. Override env: SPREAD_USD
+slippage = 0.05          # USD/oz saat stop order terpicu. Override env: SLIPPAGE_USD
+
+[session]
+signal_hours_ny = [2, 11]  # candle konfirmasi harus dibuka di jam ini (London + New York)
+
+[data]
+outputsize_m5 = 300
+outputsize_h1 = 300
+cache_ttl_h1 = 900       # data H1 cukup diambil ulang tiap 15 menit (hemat kuota API)
+min_api_gap_seconds = 1.0
+atr_period = 14
+min_bars = 60            # minimal candle closed per timeframe sebelum analisis
+
+[strategy]
+ema_trend_h1 = 50        # FILTER 1: arah trend dari EMA 50 H1
+ema_slope_bars_h1 = 3    # EMA 50 harus naik (UP) / turun (DOWN) dibanding 3 candle H1 sebelumnya
+ema_pullback_m5 = 20     # FILTER 2: harga koreksi menyentuh EMA 20 M5
+touch_tol_atr = 0.2      # toleransi sentuhan EMA (x ATR M5)
+touch_lookback_bars = 3  # sentuhan boleh terjadi di candle konfirmasi atau 3 candle sebelumnya
+min_body_ratio = 0.3     # FILTER 3: candle konfirmasi searah trend, body >= 30% range, close di sisi trend EMA 20
+swing_bars_sl = 5        # SL di balik low/high terendah/tertinggi 5 candle terakhir
+
+[execution]
+sl_buffer_atr = 0.1
+min_sl_atr = 0.5         # FILTER 4: jarak SL wajib 0.5–3.0 ATR dan minimal $1.50
+max_sl_atr = 3.0
+min_sl_usd = 1.5
+tp1_rr = 1.5
+tp2_rr = 3.0
+validity_bars = 6        # stop order berlaku 6 candle M5 (30 menit)
+max_open_signals = 1     # FILTER 5: satu sinyal aktif sekaligus (arah tidak bolak-balik)
+
+[lifecycle]
+journal_days = 14
+
+[runtime]
+relay_max_minutes = 330
+active_interval_seconds = 300
+idle_interval_seconds = 900
+funnel_log_every_cycles = 12
+state_file = "state.json"

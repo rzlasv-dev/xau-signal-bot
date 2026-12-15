@@ -1,29 +1,22 @@
-"""Pembuat candle buatan tangan untuk tes deterministik."""
+"""Alat bantu tes: settings asli + pembuat candle."""
 
 from __future__ import annotations
 
 import pandas as pd
 
-from xaubot.core.candles import add_atr
+from xaubot.candles import normalize, with_atr
+from xaubot.config import load_settings
 
-T0 = pd.Timestamp("2026-12-01 07:00", tz="UTC")  # Selasa 02:00 NY (awal sesi London)
-
-
-def frame(rows: list[tuple[float, float, float, float]], start: pd.Timestamp = T0, minutes: int = 5) -> pd.DataFrame:
-    """rows = [(open, high, low, close), ...] -> DataFrame dengan datetime & atr."""
-    df = pd.DataFrame(
-        [
-            {"datetime": start + pd.Timedelta(minutes=minutes * i), "open": o, "high": h, "low": lo, "close": c}
-            for i, (o, h, lo, c) in enumerate(rows)
-        ]
-    )
-    return add_atr(df)
+S = load_settings()
 
 
-def flat(n: int, mid: float = 2650.0, half_range: float = 1.0) -> list[tuple[float, float, float, float]]:
-    """n candle bolak-balik kecil di sekitar `mid` (ATR ~2 x half_range)."""
-    out = []
-    for i in range(n):
-        o, c = (mid - 0.3, mid + 0.3) if i % 2 == 0 else (mid + 0.3, mid - 0.3)
-        out.append((o, mid + half_range, mid - half_range, c))
-    return out
+def bars(rows: list[tuple[float, float, float, float]], start: str = "2026-12-15 08:00", minutes: int = 5) -> pd.DataFrame:
+    """rows = [(open, high, low, close), ...] mulai `start` UTC."""
+    times = pd.date_range(pd.Timestamp(start, tz="UTC"), periods=len(rows), freq=f"{minutes}min")
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close"])
+    df.insert(0, "datetime", times)
+    return with_atr(normalize(df), S.data.atr_period)
+
+
+def bar(ts: str, o: float, h: float, lo: float, c: float) -> pd.Series:
+    return pd.Series({"datetime": pd.Timestamp(ts, tz="UTC"), "open": o, "high": h, "low": lo, "close": c})

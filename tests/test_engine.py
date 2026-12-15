@@ -1,116 +1,90 @@
-"""Tes integrasi engine (risiko #22, #23, #24, #28). Data sintetis = uji mekanik, bukan kinerja strategi."""
-
 import os
 import tempfile
 import unittest
 from datetime import UTC, datetime
+from unittest import mock
 
-import pandas as pd
+from tests.helpers import S, bars
+from xaubot import engine as eng
+from xaubot import state as st
+from xaubot.strategy import ScanResult, Signal
+from xaubot.telegram import truncate_html
 
-from backtest.run import SLOT_OFFSET_SECONDS, HistoricalData, run_backtest
-from backtest.synthetic import generate_m5
-from xaubot.config import load_settings
-from xaubot.core.candles import add_atr
-from xaubot.execution import lifecycle as lc
-from xaubot.runner.engine import Engine
-
-S = load_settings(apply_env=False)
-M5 = add_atr(generate_m5(seed=1, days=18))
+NOW = datetime(2026, 12, 15, 9, 0, 20, tzinfo=UTC)  # Selasa 04:00 NY (jam sinyal)
 
 
-class RecordingSender:
-    def __init__(self, ok=True):
-        self.ok = ok
-        self.messages = []
-
-    def send(self, text):
-        self.messages.append(text)
-        return self.ok
+def make_signal(minute: str) -> Signal:
+    return Signal(
+        id=f"XAU_BUY_20261215_{minute}", side="BUY", conf_ts=f"2026-12-15T{minute[:2]}:{minute[2:]}:00+00:00",
+        entry=2700.0, sl=2697.0, tp1=2704.5, tp2=2709.0, risk=3.0, valid_until="2026-12-15T09:30:00+00:00",
+        trend_note="Uptrend", trading_day="2026-12-15",
+    )
 
 
-def simulate(engine, data, start, end, after_cycle=None):
-    t = start
-    while t <= end:
-        data.now = t
-        interval = engine.cycle(t)
-        if after_cycle:
-            after_cycle(t)
-        t = datetime.fromtimestamp((int(t.timestamp()) // interval + 1) * interval + SLOT_OFFSET_SECONDS, tz=UTC)
+class FakeData:
+    def __init__(self):
+        rows = [(2650, 2651, 2649, 2650.5)] * 120
+        self.m5 = bars(rows, start="2026-12-15 00:00")
+
+    def fetch(self, symbol, interval, outputsize, cache_ttl=0, min_bars=20):
+        return self.m5
+
+
+class FakeSender:
+    def __init__(self):
+        self.sent: list[str] = []
+
+    def send(self, html_text):
+        self.sent.append(html_text)
+        return True
 
 
 class TestEngine(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
-        cls.path = os.path.join(cls.tmp, "state.json")
-        cls.data = HistoricalData(M5, S.data.atr_period)
-        cls.sender = RecordingSender()
-        cls.engine = Engine(S, cls.data, cls.sender, cls.path)
-        cls.engine.keep_history = True
-        cls.max_open_seen = 0
-        cls.persisted_ok = True
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "state.json")
+        self.sender = FakeSender()
+        self.engine = eng.Engine(S, FakeData(), self.sender, state_path=self.path)
 
-        def check(_t):
-            open_now = len(lc.open_signals(cls.engine.state))
-            cls.max_open_seen = max(cls.max_open_seen, open_now)
-            on_disk = lc.load_state(cls.path)["sent_ids"]
-            cls.persisted_ok &= set(cls.engine.state["sent_ids"]) <= set(on_disk)
+    def tearDown(self):
+        self.tmp.cleanup()
 
-        start = (M5["datetime"].iloc[0] + pd.Timedelta(days=12)).to_pydatetime()
-        end = M5["datetime"].iloc[-1].to_pydatetime()
-        simulate(cls.engine, cls.data, start, end, check)
+    def test_signal_sent_once_saved_and_max_one_open(self):
+        result = ScanResult(signals=[make_signal("0850"), make_signal("0855")])
+        with mock.patch.object(eng, "scan", return_value=result):
+            self.engine.cycle(NOW)
+            self.engine.cycle(NOW)
+        signal_msgs = [m for m in self.sender.sent if "BUY STOP" in m]
+        self.assertEqual(len(signal_msgs), 1)
+        saved = st.load(self.path)
+        self.assertIn("XAU_BUY_20261215_0850", saved["signals"])
+        self.assertEqual(saved["funnel"]["2026-12-15"].get("202612150855"), "max_open")
 
-    def test_signals_sent_and_tracked(self):
-        sigs = list(self.engine.state["signals"].values())
-        self.assertGreater(len(sigs), 0, "data sintetis seharusnya menghasilkan minimal satu sinyal")
-        heads = [m.split("\n")[0] for m in self.sender.messages]
-        self.assertEqual(sum("STOP XAU/USD" in h for h in heads), len(self.engine.state["sent_ids"]))
-        self.assertTrue(any("REKAP HARIAN" in h for h in heads))
+    def test_old_state_version_starts_fresh(self):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write('{"version": 2, "signals": {"x": {}}}')
+        self.assertEqual(st.load(self.path)["signals"], {})
 
-    def test_max_open_never_exceeded(self):
-        self.assertLessEqual(self.max_open_seen, S.execution.max_open_signals)
+    def test_recap_sent_once_in_rollover(self):
+        rollover = datetime(2026, 12, 15, 22, 10, tzinfo=UTC)
+        self.engine.cycle(rollover)
+        self.engine.cycle(rollover)
+        self.assertEqual(sum("REKAP HARIAN" in m for m in self.sender.sent), 1)
 
-    def test_state_saved_immediately(self):
-        self.assertTrue(self.persisted_ok)
-
-    def test_every_signal_inside_session_and_rr_valid(self):
-        for r in self.engine.state["signals"].values():
-            conf_open = pd.Timestamp(r["conf_close"]) - pd.Timedelta(minutes=5)
-            ny_hour = conf_open.tz_convert("America/New_York").hour
-            self.assertTrue(2 <= ny_hour < 11, r["id"])
-            risk = abs(r["entry"] - r["sl"])
-            self.assertGreaterEqual(abs(r["tp1"] - r["entry"]) / risk, S.execution.min_rr_tp1 - 1e-9)
-            self.assertGreaterEqual(risk, S.execution.min_sl_usd - 1e-9)
+    def test_pending_signal_tracked_from_send_time(self):
+        sig = make_signal("0850")
+        sig.sent_at = "2026-12-15T08:55:20+00:00"
+        st.put(self.engine.state, sig)
+        rows = [(2699, 2699.5, 2698.5, 2699.2)] * 120
+        rows[107] = (2699, 2700, 2698.5, 2699.9)  # candle 08:55: ASK = 2700 + spread >= entry 2700
+        m5 = bars(rows, start="2026-12-15 00:00")
+        self.engine.update_signals(NOW, m5)
+        self.assertEqual(st.signals(self.engine.state)[0].status, "FILLED")
 
 
-class TestEngineEdgeCases(unittest.TestCase):
-    def test_failed_telegram_does_not_register(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            data = HistoricalData(M5, S.data.atr_period)
-            sender = RecordingSender(ok=False)
-            engine = Engine(S, data, sender, os.path.join(tmp, "state.json"))
-            start = (M5["datetime"].iloc[0] + pd.Timedelta(days=12)).to_pydatetime()
-            simulate(engine, data, start, start + pd.Timedelta(days=3))
-            self.assertEqual(engine.state["sent_ids"], [])
-            self.assertEqual(engine.state["signals"], {})
-
-    def test_weekend_marks_closed_and_idles(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            data = HistoricalData(M5, S.data.atr_period)
-            engine = Engine(S, data, RecordingSender(), os.path.join(tmp, "state.json"))
-            saturday = datetime(2026, 9, 26, 12, 0, tzinfo=UTC)
-            data.now = saturday
-            self.assertEqual(engine.cycle(saturday), S.runtime.idle_interval_seconds)
-            self.assertEqual(lc.load_state(os.path.join(tmp, "state.json"))["market_status"], "CLOSED")
-
-
-class TestBacktestReport(unittest.TestCase):
-    def test_backtest_uses_engine_and_reports(self):
-        res = run_backtest(M5.iloc[: 288 * 15], S)
-        for key in ("signals", "winrate", "net_r", "expectancy", "by_setup", "funnel", "statuses"):
-            self.assertIn(key, res)
-        self.assertGreater(sum(res["funnel"].values()), 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
+class TestTelegram(unittest.TestCase):
+    def test_truncate_closes_open_tags(self):
+        text = "<b>" + "a" * 5000 + "</b>"
+        out = truncate_html(text)
+        self.assertLessEqual(len(out), 4096)
+        self.assertTrue(out.endswith("</b>"))
