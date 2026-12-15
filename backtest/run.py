@@ -1,10 +1,11 @@
 """
-Backtest walk-forward: menjalankan `Engine` yang SAMA dengan bot live, siklus demi siklus dengan interval
-yang sama, memakai data historis yang dipotong sampai waktu simulasi (tanpa melihat masa depan).
+Backtest memakai ENGINE YANG SAMA dengan bot live (data & Telegram diganti versi palsu).
 
-  python -m backtest.run --self-test                       # data sintetis (uji mekanik saja)
-  python -m backtest.run --csv-m5 xauusd_m5.csv            # data MT5 asli (M15/H1 diresample dari M5)
-  python -m backtest.run --csv-m5 m5.csv --tz-offset 2     # bila waktu CSV = UTC+2
+  python -m backtest.run --self-test                 # uji mekanik di data sintetis (bukan bukti profit)
+  python -m backtest.run --csv-m5 xauusd_m5.csv      # data MT5 asli; H1 dibuat dari M5
+  python -m backtest.run --csv-m5 data.csv --tz-offset 2   # jam server broker UTC+2
+
+CSV: kolom datetime,open,high,low,close — atau ekspor MT5 (<DATE>,<TIME>,<OPEN>,<HIGH>,<LOW>,<CLOSE>,...).
 """
 
 from __future__ import annotations
@@ -13,160 +14,112 @@ import argparse
 import os
 import tempfile
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
+import numpy as np
 import pandas as pd
 
-from xaubot.config import Settings, load_settings, override
-from xaubot.core.candles import add_atr, normalize_ohlc, resample
-from xaubot.execution.trade_sim import SL_HIT, WIN_STATUSES
-from xaubot.runner.engine import Engine
-
-SLOT_OFFSET_SECONDS = 20  # sama dengan aligned_sleep_seconds di runner live
+from xaubot import state as st
+from xaubot.candles import normalize, resample, with_atr
+from xaubot.config import Settings, load_settings
+from xaubot.engine import Engine
 
 
-class HistoricalData:
-    """Penyedia data: hanya candle yang sudah TUTUP pada waktu simulasi `now`."""
+class ReplayData:
+    """Mengembalikan hanya candle yang SUDAH tutup pada waktu simulasi (tanpa mengintip masa depan)."""
 
     def __init__(self, m5: pd.DataFrame, atr_period: int):
-        self.frames = {
-            "5min": (m5, 5),
-            "15min": (resample(m5, 15, atr_period), 15),
-            "1h": (resample(m5, 60, atr_period), 60),
-        }
-        self.now: datetime | None = None
+        self.frames = {"5min": (with_atr(m5, atr_period), 5), "1h": (resample(m5, 60, atr_period), 60)}
+        self.now = pd.Timestamp("1970-01-01", tz="UTC")
 
     def fetch(self, symbol, interval, outputsize, cache_ttl=0, min_bars=20):
-        df, tf = self.frames[interval]
-        cutoff = pd.Timestamp(self.now) - pd.Timedelta(minutes=tf)
-        out = df[df["datetime"] <= cutoff].tail(outputsize).reset_index(drop=True)
-        return out if len(out) >= min_bars else None
+        df, minutes = self.frames[interval]
+        closed = df[(df["datetime"] + pd.Timedelta(minutes=minutes)) <= self.now]
+        return closed.tail(outputsize).reset_index(drop=True)
 
 
-class SilentSender:
+class Silent:
     def __init__(self):
         self.messages: list[str] = []
 
-    def send(self, text: str) -> bool:
-        self.messages.append(text)
+    def send(self, html_text: str) -> bool:
+        self.messages.append(html_text)
         return True
 
 
-def load_ohlc(path: str, tz_offset_hours: float = 0.0) -> pd.DataFrame:
-    df = pd.read_csv(path)
-    df.columns = [str(c).strip().lower().strip("<>") for c in df.columns]
-    if "date" in df.columns and "time" in df.columns and "datetime" not in df.columns:
-        df["datetime"] = df["date"].astype(str) + " " + df["time"].astype(str)
-    tcol = next((c for c in ("datetime", "timestamp", "time", "date") if c in df.columns), None)
-    if tcol is None:
-        raise ValueError(f"Kolom waktu tidak ditemukan: {list(df.columns)}")
-    df = df.rename(columns={tcol: "datetime"})
-    df["datetime"] = pd.to_datetime(df["datetime"], utc=True) - pd.Timedelta(hours=tz_offset_hours)
-    return normalize_ohlc(df)
+def load_csv(path: str, tz_offset_hours: float = 0.0) -> pd.DataFrame:
+    raw = pd.read_csv(path, sep=None, engine="python")
+    raw.columns = [str(c).strip("<>").strip().lower() for c in raw.columns]
+    if "datetime" not in raw.columns:
+        if {"date", "time"} <= set(raw.columns):
+            raw["datetime"] = raw["date"].astype(str) + " " + raw["time"].astype(str)
+        else:
+            raise ValueError("CSV butuh kolom datetime atau date+time")
+    raw["datetime"] = pd.to_datetime(raw["datetime"].astype(str).str.replace(".", "-", regex=False))
+    raw["datetime"] = raw["datetime"] - pd.Timedelta(hours=tz_offset_hours)
+    return normalize(raw)
 
 
-def run_backtest(m5: pd.DataFrame, s: Settings, warmup_days: int = 12) -> dict:
-    m5 = add_atr(normalize_ohlc(m5), s.data.atr_period)
-    data = HistoricalData(m5, s.data.atr_period)
-    sender = SilentSender()
+def synthetic_m5(days: int = 20, seed: int = 7) -> pd.DataFrame:
+    """Harga acak bergantian trend naik/turun — hanya untuk menguji mekanik, bukan profit."""
+    rng = np.random.default_rng(seed)
+    n = days * 288
+    drift = np.repeat(rng.choice([0.04, -0.04, 0.0], size=n // 96 + 1), 96)[:n]
+    close = 2600 + np.cumsum(drift + rng.normal(0, 0.6, n))
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    wick = np.abs(rng.normal(0, 0.5, n))
+    high = np.maximum(open_, close) + wick
+    low = np.minimum(open_, close) - np.abs(rng.normal(0, 0.5, n))
+    start = pd.Timestamp("2026-11-02 00:00", tz="UTC")  # Senin
+    times = pd.date_range(start, periods=n, freq="5min")
+    df = pd.DataFrame({"datetime": times, "open": open_, "high": high, "low": low, "close": close})
+    return normalize(df)
+
+
+def run_backtest(m5: pd.DataFrame, s: Settings) -> dict:
+    data, sender = ReplayData(m5, s.data.atr_period), Silent()
     with tempfile.TemporaryDirectory() as tmp:
-        engine = Engine(s, data, sender, os.path.join(tmp, "state.json"))
-        engine.keep_history = True
-        t = (m5["datetime"].iloc[0] + pd.Timedelta(days=warmup_days)).to_pydatetime()
-        end = (m5["datetime"].iloc[-1] + pd.Timedelta(minutes=5)).to_pydatetime()
-        while t <= end:
-            data.now = t
-            interval = engine.cycle(t)
-            ts = t.timestamp()
-            t = datetime.fromtimestamp((int(ts) // interval + 1) * interval + SLOT_OFFSET_SECONDS, tz=UTC)
-        state = engine.state
-    return summarize(state, sender.messages)
-
-
-def summarize(state: dict, messages: list[str]) -> dict:
-    sigs = sorted(state["signals"].values(), key=lambda r: r["sent_at"])
-    closed = [r for r in sigs if r["status"] in (*WIN_STATUSES, SL_HIT)]
-    wins = [r for r in closed if r["status"] in WIN_STATUSES]
-    gross_w = sum(r["pnl_r"] for r in closed if r["pnl_r"] > 0)
-    gross_l = -sum(r["pnl_r"] for r in closed if r["pnl_r"] < 0)
-    equity = peak = max_dd = 0.0
-    for r in closed:
-        equity += r["pnl_r"]
-        peak = max(peak, equity)
-        max_dd = max(max_dd, peak - equity)
-    days = {r["trading_day"] for r in sigs}
-    funnel = Counter()
-    for day in state["funnel"].values():
-        funnel.update(day.values())
-
-    def group(key: str) -> dict:
-        out: dict[str, dict] = {}
-        for r in closed:
-            g = out.setdefault(r[key], {"trades": 0, "wins": 0, "net_r": 0.0})
-            g["trades"] += 1
-            g["wins"] += r["status"] in WIN_STATUSES
-            g["net_r"] = round(g["net_r"] + r["pnl_r"], 2)
-        return out
-
+        engine = Engine(s, data, sender, state_path=os.path.join(tmp, "state.json"), keep_history=True)
+        for t in m5["datetime"]:
+            data.now = t + pd.Timedelta(minutes=5) + timedelta(seconds=20)
+            engine.cycle(data.now.to_pydatetime())
+        sigs = st.signals(engine.state)
+    status = Counter(s_.status for s_ in sigs)
+    filled = [x for x in sigs if x.fill is not None]
+    closed = [x for x in filled if x.closed_at]
+    wins = sum(1 for x in closed if x.status in ("TP2", "BE"))
+    losses = sum(1 for x in closed if x.status == "SL")
     return {
         "signals": len(sigs),
-        "active_days": len(days),
-        "closed": len(closed),
-        "wins": len(wins),
-        "winrate": round(100 * len(wins) / len(closed), 1) if closed else 0.0,
-        "net_r": round(sum(r["pnl_r"] for r in closed), 2),
-        "expectancy": round(sum(r["pnl_r"] for r in closed) / len(closed), 3) if closed else 0.0,
-        "profit_factor": round(gross_w / gross_l, 2) if gross_l else (float("inf") if gross_w else 0.0),
-        "max_dd_r": round(max_dd, 2),
-        "statuses": dict(Counter(r["status"] for r in sigs)),
-        "by_setup": group("setup"),
-        "by_side": group("side"),
-        "funnel": dict(funnel.most_common()),
-        "messages": len(messages),
-        "trades": sigs,
+        "filled": len(filled),
+        "status": dict(status),
+        "winrate": round(100 * wins / (wins + losses), 1) if wins + losses else None,
+        "net_r": round(sum(x.result_r or 0 for x in closed), 2),
+        "by_side": dict(Counter(x.side for x in sigs)),
+        "messages": len(sender.messages),
     }
 
 
-def print_summary(res: dict, trading_days: int) -> None:
-    per_day = res["signals"] / trading_days if trading_days else 0
-    print(f"Sinyal: {res['signals']} dalam {trading_days} hari trading ({per_day:.1f}/hari) | Selesai: {res['closed']}")
-    print(
-        f"Winrate: {res['winrate']}% | Net: {res['net_r']:+}R | Expectancy: {res['expectancy']:+}R | "
-        f"PF: {res['profit_factor']} | MaxDD: {res['max_dd_r']}R"
-    )
-    print(f"Status: {res['statuses']}")
-    print(f"Per setup: {res['by_setup']}")
-    print(f"Per arah: {res['by_side']}")
-    print(f"Funnel pola: {res['funnel']}")
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Backtest XAU/USD price action bot")
-    ap.add_argument("--csv-m5", help="CSV M5 (MT5: Date,Time,Open,High,Low,Close atau datetime,open,...)")
-    ap.add_argument("--tz-offset", type=float, default=0.0, help="Offset jam waktu CSV terhadap UTC")
-    ap.add_argument("--spread", type=float)
-    ap.add_argument("--self-test", action="store_true", help="Data sintetis (uji mekanik, bukan data pasar)")
-    ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--days", type=int, default=40)
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Backtest XAU/USD trend pullback")
+    ap.add_argument("--csv-m5")
+    ap.add_argument("--tz-offset", type=float, default=0.0)
+    ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
-
     s = load_settings()
-    if args.spread is not None:
-        s = override(s, "costs", spread=args.spread)
     if args.self_test:
-        from backtest.synthetic import generate_m5
-
-        m5 = generate_m5(args.seed, args.days)
-        print("⚠️  Data sintetis (random walk): winrate/R tidak bermakna, hanya uji mekanik.")
+        m5 = synthetic_m5()
+    elif args.csv_m5:
+        m5 = load_csv(args.csv_m5, args.tz_offset)
     else:
-        if not args.csv_m5:
-            ap.error("--csv-m5 wajib (atau --self-test)")
-        m5 = load_ohlc(args.csv_m5, args.tz_offset)
-    res = run_backtest(m5, s)
-    start = m5["datetime"].iloc[0] + timedelta(days=12)
-    trading_days = m5[m5["datetime"] >= start]["datetime"].dt.date.nunique()
-    print_summary(res, trading_days)
+        ap.error("pakai --self-test atau --csv-m5 FILE")
+    print(f"Data: {len(m5)} candle M5 ({m5['datetime'].iloc[0]} s.d. {m5['datetime'].iloc[-1]})")
+    for k, v in run_backtest(m5, s).items():
+        print(f"{k:9}: {v}")
+    if args.self_test:
+        print("Catatan: data sintetis hanya menguji mekanik bot, bukan bukti strategi untung.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

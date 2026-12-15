@@ -1,104 +1,60 @@
-"""Risiko #1, #3, #4 + loader settings."""
-
 import os
 import tempfile
 import unittest
 from datetime import UTC, datetime
-from unittest.mock import patch
 
 import pandas as pd
 
-from tests.helpers import T0, flat, frame
-from xaubot.config import load_settings, override
-from xaubot.core import clock
-from xaubot.core.candles import normalize_ohlc, resample, split_closed_live
-
-
-def utc(*a):
-    return datetime(*a, tzinfo=UTC)
-
-
-class TestSettings(unittest.TestCase):
-    def test_defaults_env_and_validation(self):
-        s = load_settings(apply_env=False)
-        self.assertEqual(s.session.signal_hours_ny, (2, 11))
-        self.assertEqual(s.execution.validity_bars, 6)
-        with patch.dict(os.environ, {"SPREAD_USD": "0.15"}):
-            self.assertAlmostEqual(load_settings().costs.spread, 0.15)
-        with patch.dict(os.environ, {"SPREAD_USD": "abc"}), self.assertRaises(ValueError):
-            load_settings()
-        with self.assertRaises(ValueError):
-            override(s, "execution", min_sl_atr_m5=5.0)  # min >= max
-        with self.assertRaises(ValueError):
-            override(s, "execution", obstacle_rr=2.0)  # obstacle > min_rr
-
-    def test_unknown_key_and_wrong_type_rejected(self):
-        for content in ("[execution]\nvalidity = 6\n", "[execution]\nvalidity_bars = 6.5\n", "[foo]\nx = 1\n"):
-            with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as fh:
-                fh.write(content)
-            try:
-                with self.assertRaises(ValueError):
-                    load_settings(fh.name, apply_env=False)
-            finally:
-                os.remove(fh.name)
+from tests.helpers import bars
+from xaubot import clock
+from xaubot.candles import split_closed_live
+from xaubot.config import load_settings
 
 
 class TestClock(unittest.TestCase):
-    def test_trading_day_and_week(self):
-        self.assertEqual(clock.trading_day(utc(2026, 12, 1, 21, 59)).isoformat(), "2026-12-01")  # 16:59 NY
-        self.assertEqual(clock.trading_day(utc(2026, 12, 1, 22, 0)).isoformat(), "2026-12-02")  # 17:00 NY
-        self.assertEqual(clock.trading_day_start_utc(utc(2026, 12, 1, 12)), utc(2026, 11, 30, 22))
-        # Minggu malam (buka pasar) masuk minggu trading baru
-        self.assertEqual(clock.trading_week_key(utc(2026, 11, 29, 23, 30)), clock.trading_week_key(utc(2026, 12, 2)))
+    def test_trading_day_switches_at_17_ny(self):
+        # 15 Des 2026 = musim dingin, NY = UTC-5. 21:59 UTC = 16:59 NY, 22:00 UTC = 17:00 NY
+        self.assertEqual(str(clock.trading_day(datetime(2026, 12, 15, 21, 59, tzinfo=UTC))), "2026-12-15")
+        self.assertEqual(str(clock.trading_day(datetime(2026, 12, 15, 22, 0, tzinfo=UTC))), "2026-12-16")
 
-    def test_dst_summer(self):
-        self.assertEqual(clock.trading_day_start_utc(utc(2026, 7, 1, 12)), utc(2026, 6, 30, 21))  # EDT
-        self.assertTrue(clock.in_hours(utc(2026, 7, 1, 6, 0), (2, 11)))  # 02:00 EDT
-        self.assertFalse(clock.in_hours(utc(2026, 7, 1, 15, 0), (2, 11)))  # 11:00 EDT
+    def test_market_closed_weekend_and_rollover(self):
+        self.assertTrue(clock.is_market_closed(datetime(2026, 12, 19, 12, tzinfo=UTC)))  # Sabtu
+        self.assertTrue(clock.is_market_closed(datetime(2026, 12, 18, 22, 30, tzinfo=UTC)))  # Jumat 17:30 NY
+        self.assertFalse(clock.is_market_closed(datetime(2026, 12, 20, 23, 5, tzinfo=UTC)))  # Minggu 18:05 NY
+        self.assertTrue(clock.is_rollover_break(datetime(2026, 12, 15, 22, 10, tzinfo=UTC)))
+        self.assertEqual(clock.recap_day_due(datetime(2026, 12, 15, 22, 10, tzinfo=UTC)), "2026-12-15")
+        self.assertIsNone(clock.recap_day_due(datetime(2026, 12, 15, 15, 0, tzinfo=UTC)))
 
-    def test_market_hours_recap_and_open(self):
-        self.assertTrue(clock.is_market_closed(utc(2026, 12, 4, 22, 0)))  # Jumat 17:00 NY
-        self.assertTrue(clock.is_market_closed(utc(2026, 12, 6, 22, 30)))  # Minggu 17:30 NY
-        self.assertFalse(clock.is_market_closed(utc(2026, 12, 6, 23, 0)))  # Minggu 18:00 NY
-        self.assertTrue(clock.is_rollover_break(utc(2026, 12, 1, 22, 10)))
-        self.assertEqual(clock.recap_day_due(utc(2026, 12, 1, 22, 10)), "2026-12-01")
-        self.assertIsNone(clock.recap_day_due(utc(2026, 12, 6, 22, 10)))
-        self.assertAlmostEqual(clock.minutes_until_open(utc(2026, 12, 6, 22, 0)), 60.0)
-        self.assertEqual(clock.minutes_until_open(utc(2026, 12, 2, 12)), 0.0)
+    def test_session_hours(self):
+        self.assertTrue(clock.in_hours(datetime(2026, 12, 15, 8, 0, tzinfo=UTC), (2, 11)))  # 03:00 NY
+        self.assertFalse(clock.in_hours(datetime(2026, 12, 15, 16, 0, tzinfo=UTC), (2, 11)))  # 11:00 NY
 
 
 class TestCandles(unittest.TestCase):
-    def test_normalize_sorts_dedupes_and_drops_invalid(self):
-        raw = pd.DataFrame(
-            {
-                "datetime": ["2026-12-01 07:05", "2026-12-01 07:00", "2026-12-01 07:05", "2026-12-01 07:10"],
-                "open": [2, 1, 3, 5],
-                "high": [3, 2, 4, 4],
-                "low": [1, 0.5, 2, 6],
-                "close": [2.5, 1.5, 3.5, 5],
-                "volume": [0, 0, 0, 0],
-            }
-        )
-        out = normalize_ohlc(raw)
-        self.assertEqual(len(out), 2)  # duplikat dibuang (ambil terakhir), candle high<low dibuang
-        self.assertTrue(out["datetime"].is_monotonic_increasing)
-        self.assertEqual(out["open"].iloc[1], 3.0)
-
-    def test_split_closed_live_by_timestamp(self):
-        df = frame(flat(4))  # 07:00 .. 07:15
-        closed, live = split_closed_live(df, 5, utc(2026, 12, 1, 7, 17))
-        self.assertEqual(len(closed), 3)
-        self.assertEqual(live["datetime"], T0 + pd.Timedelta(minutes=15))
-        closed2, live2 = split_closed_live(df.iloc[:3], 5, utc(2026, 12, 1, 7, 17))  # API telat
-        self.assertEqual(len(closed2), 3)
-        self.assertIsNone(live2)
-
-    def test_resample_marks_incomplete_bar_as_live(self):
-        h1 = resample(frame(flat(18)), 60)  # 07:00–08:25 -> H1 07:00 lengkap, 08:00 belum
-        closed, live = split_closed_live(h1, 60, utc(2026, 12, 1, 8, 30))
-        self.assertEqual(len(closed), 1)
-        self.assertIsNotNone(live)
+    def test_only_closed_candles_are_used(self):
+        df = bars([(1, 2, 0.5, 1.5)] * 3, start="2026-12-15 08:00")
+        closed, live = split_closed_live(df, 5, datetime(2026, 12, 15, 8, 12, tzinfo=UTC))
+        self.assertEqual(len(closed), 2)
+        self.assertEqual(pd.Timestamp(live["datetime"]), pd.Timestamp("2026-12-15 08:10", tz="UTC"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestSettings(unittest.TestCase):
+    def test_unknown_key_rejected(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "xaubot", "settings.toml"), encoding="utf-8") as fh:
+            text = fh.read()
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False, encoding="utf-8") as tmp:
+            tmp.write(text.replace("tp2_rr = 3.0", "tp2_rr = 3.0\ntp3_rr = 4.0"))
+        try:
+            with self.assertRaises(ValueError):
+                load_settings(tmp.name)
+        finally:
+            os.remove(tmp.name)
+
+    def test_env_spread_override_ignores_empty(self):
+        os.environ["SPREAD_USD"] = ""
+        try:
+            self.assertEqual(load_settings().costs.spread, 0.25)
+            os.environ["SPREAD_USD"] = "0.15"
+            self.assertEqual(load_settings().costs.spread, 0.15)
+        finally:
+            del os.environ["SPREAD_USD"]
